@@ -1,7 +1,7 @@
 name: Verify completeness-store repair
 on:
   push:
-    branches: [verify/completeness-repair]
+    branches: [verify/completeness-repair-red]
     paths: [.github/workflows/verify-completeness-repair.yaml, nativelink-store/src/completeness_checking_store.rs, nativelink-store/tests/completeness_checking_store_test.rs]
 permissions:
   contents: read
