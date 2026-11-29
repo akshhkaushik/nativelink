@@ -468,9 +468,10 @@ async fn remove_cached_drops_only_the_fast_tier_copy() -> Result<(), Error> {
 async fn verify_store_repair_drops_a_corrupt_cached_ac_entry() -> Result<(), Error> {
     let (ac_store, fast, slow, action_result_digest) = setup_fast_slow_ac().await?;
     let key = StoreKey::from(action_result_digest);
-    // Corrupt only the fast-tier copy: short bytes stored under the real digest.
-    fast.update_oneshot(action_result_digest, "ba".into())
-        .await?;
+    // Corrupt only the fast-tier copy: a truncated ActionResult (empty bytes
+    // decode as a default ActionResult) under the real digest, so the entry
+    // still decodes but fails the size check.
+    fast.update_oneshot(action_result_digest, "".into()).await?;
     let checked = VerifyStore::new(
         &VerifySpec {
             backend: StoreSpec::Memory(MemorySpec::default()),
