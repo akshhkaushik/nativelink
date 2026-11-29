@@ -16,9 +16,7 @@ use core::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nativelink_config::stores::{
-    FastSlowSpec, MemorySpec, StoreDirection, StoreSpec, VerifySpec,
-};
+use nativelink_config::stores::{FastSlowSpec, MemorySpec, StoreDirection, StoreSpec, VerifySpec};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -154,7 +152,10 @@ async fn setup_fast_slow_ac() -> Result<
 > {
     let fast = MemoryStore::new(&MemorySpec::default());
     let slow = MemoryStore::new(&MemorySpec::default());
-    let backend = Store::new(fast_slow(Store::new(fast.clone()), Store::new(slow.clone())));
+    let backend = Store::new(fast_slow(
+        Store::new(fast.clone()),
+        Store::new(slow.clone()),
+    ));
     let (ac_store, _cas_store, action_result_digest) = setup_with_backend(backend).await?;
     Ok((ac_store, fast, slow, action_result_digest))
 }
@@ -468,7 +469,8 @@ async fn verify_store_repair_drops_a_corrupt_cached_ac_entry() -> Result<(), Err
     let (ac_store, fast, slow, action_result_digest) = setup_fast_slow_ac().await?;
     let key = StoreKey::from(action_result_digest);
     // Corrupt only the fast-tier copy: short bytes stored under the real digest.
-    fast.update_oneshot(action_result_digest, "ba".into()).await?;
+    fast.update_oneshot(action_result_digest, "ba".into())
+        .await?;
     let checked = VerifyStore::new(
         &VerifySpec {
             backend: StoreSpec::Memory(MemorySpec::default()),
