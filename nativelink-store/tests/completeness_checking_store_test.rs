@@ -486,11 +486,16 @@ async fn verify_store_repair_drops_a_corrupt_cached_ac_entry() -> Result<(), Err
         .unwrap_err();
     assert_eq!(err.code, Code::DataLoss);
     // Repair must drop the corrupt fast-tier copy through the
-    // completeness-checking layer and keep the durable copy.
+    // completeness-checking layer; the repair read then re-heals the
+    // cache from the durable copy, so the fast tier holds the
+    // full-size entry again instead of the truncated one.
+    let healed = fast
+        .get_part_unchunked(action_result_digest, 0, None)
+        .await?;
     assert_eq!(
-        fast.has(key.borrow()).await?,
-        None,
-        "the corrupt fast-tier copy should be dropped by repair"
+        healed.len() as u64,
+        action_result_digest.size_bytes(),
+        "the fast tier should hold the healed full-size copy after repair"
     );
     assert!(
         slow.has(key.borrow()).await?.is_some(),
