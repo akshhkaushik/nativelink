@@ -1,0 +1,11 @@
+name: CI probe
+
+on:
+  push:
+    branches: [test/ci-probe]
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo hi
