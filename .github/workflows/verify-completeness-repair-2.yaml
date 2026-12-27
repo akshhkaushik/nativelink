@@ -1,3 +1,4 @@
+# Temporary: run the store tests on this branch before the PR opens.
 name: Verify repair forwarding
 
 on:
