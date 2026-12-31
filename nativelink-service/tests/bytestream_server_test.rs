@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -39,6 +39,7 @@ use nativelink_proto::google::bytestream::{
 use nativelink_service::bytestream_server::ByteStreamServer;
 use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
 use nativelink_store::default_store_factory::store_factory;
+use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::channel_body_for_tests::ChannelBody;
@@ -3046,5 +3047,294 @@ async fn read_streams_keep_the_request_digest_function() -> Result<(), Box<dyn c
         assert_eq!(func, DigestHasherFunc::Blake3, "{blobs}");
         assert_eq!(seen_trace_id, trace_id, "{blobs}");
     }
+    Ok(())
+}
+
+/// A fast tier that takes the whole backfill and then holds its commit open,
+/// counting the commits it is asked to make so a test can tell one fill from
+/// two.
+#[derive(Debug, MetricsComponent)]
+struct GatedCommitStore {
+    inner: Store,
+    /// Flipped by the test to let a held commit finish.
+    open: Arc<tokio::sync::watch::Sender<bool>>,
+    commits_started: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl StoreDriver for GatedCommitStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        mut reader: DropCloserReadHalf,
+        _size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        // Take the whole backfill, then stall the commit until the test
+        // releases it, the way a store waiting on a write permit does.
+        let data = reader.consume(None).await?;
+        self.commits_started.fetch_add(1, Ordering::AcqRel);
+        let mut open = self.open.subscribe();
+        open.wait_for(|is_open| *is_open)
+            .await
+            .map_err(|err| make_err!(Code::Internal, "commit gate closed: {err}"))?;
+        let size = u64::try_from(data.len())?;
+        self.inner.update_oneshot(key.into_owned(), data).await?;
+        Ok(size)
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(GatedCommitStore);
+
+/// A slow tier that counts the reads it serves, so a test can tell one fill
+/// from two.
+#[derive(Debug, MetricsComponent)]
+struct CountingSlowStore {
+    inner: Store,
+    reads: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl StoreDriver for CountingSlowStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(CountingSlowStore);
+
+/// One full read of the blob under `HASH1` through the generated gRPC
+/// client, ending when the server ends the stream.
+async fn read_through_the_rpc(
+    client: &mut ByteStreamClient<Channel>,
+    data_len: usize,
+) -> Result<Vec<u8>, tonic::Status> {
+    let mut stream = client
+        .read(ReadRequest {
+            resource_name: format!("{INSTANCE_NAME}/blobs/{HASH1}/{data_len}"),
+            read_offset: 0,
+            read_limit: 0,
+        })
+        .await?
+        .into_inner();
+    let mut data = Vec::new();
+    while let Some(message) = stream.next().await {
+        data.extend_from_slice(&message?.data);
+    }
+    Ok(data)
+}
+
+/// The ownership question on #3469, asked at the RPC boundary: `inner_read`
+/// drops the producer as soon as it sees EOF, so with the fast tier's commit
+/// held open, does the fill the reader left behind still serve a second
+/// reader, and does its backfill still land?
+///
+/// Read A must reach EOF while the commit is held. Read B, of the same
+/// digest and before the commit lands, must join the fill A left behind
+/// instead of reading the slow tier and starting a backfill of its own. Once
+/// the commit is released the backfill must land, and read C must be served
+/// from the fast tier.
+#[nativelink_test]
+async fn early_eof_keeps_the_backfill_lifecycle_and_coalescing()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA_LEN: usize = 2048;
+    let data = vec![7u8; DATA_LEN];
+    let digest = DigestInfo::try_new(HASH1, DATA_LEN)?;
+
+    let slow_inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    slow_inner
+        .update_oneshot(digest, data.clone().into())
+        .await?;
+    let fast_inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+
+    let (open_tx, _open_rx) = tokio::sync::watch::channel(false);
+    let open = Arc::new(open_tx);
+    let commits_started = Arc::new(AtomicU64::new(0));
+    let slow_reads = Arc::new(AtomicU64::new(0));
+
+    let store_manager = StoreManager::new();
+    store_manager.add_store(
+        "main_cas",
+        Store::new(FastSlowStore::new(
+            &nativelink_config::stores::FastSlowSpec {
+                fast: StoreSpec::Memory(MemorySpec::default()),
+                slow: StoreSpec::Memory(MemorySpec::default()),
+                fast_direction: nativelink_config::stores::StoreDirection::default(),
+                slow_direction: nativelink_config::stores::StoreDirection::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                // The production default: no cache-fill inactivity bound, so
+                // nothing but the commit itself bounds the read on main.
+                leader_inactivity_timeout_s: 0,
+            },
+            Store::new(Arc::new(GatedCommitStore {
+                inner: fast_inner.clone(),
+                open: Arc::clone(&open),
+                commits_started: Arc::clone(&commits_started),
+            })),
+            Store::new(Arc::new(CountingSlowStore {
+                inner: slow_inner.clone(),
+                reads: Arc::clone(&slow_reads),
+            })),
+        )),
+    )?;
+    let bs_server = make_bytestream_server(&store_manager, None)?;
+    let (_server, mut client) = server_and_client_stub(bs_server, HttpListener::default()).await;
+
+    // Read A: the slow-tier hit, through EOF, with the fast tier's commit
+    // still held open.
+    let bytes_a = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_through_the_rpc(&mut client, DATA_LEN),
+    )
+    .await
+    .expect("read A must reach EOF while the fast tier's commit is held open")?;
+    assert_eq!(bytes_a, data, "read A must receive the whole blob");
+    assert_eq!(
+        commits_started.load(Ordering::Acquire),
+        1,
+        "the slow-tier hit must start exactly one backfill"
+    );
+
+    // Read B, the same digest, before the commit lands. Its producer is a
+    // second stream of its own.
+    let bytes_b = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_through_the_rpc(&mut client, DATA_LEN),
+    )
+    .await
+    .expect("read B must reach EOF while the commit is still held open")?;
+    assert_eq!(bytes_b, data, "read B must receive the whole blob");
+    assert_eq!(
+        slow_reads.load(Ordering::Acquire),
+        1,
+        "read B must join the fill in flight instead of reading the slow tier again"
+    );
+    assert_eq!(
+        commits_started.load(Ordering::Acquire),
+        1,
+        "read B must not start a second backfill"
+    );
+
+    // Release the commit. The backfill has to land even though the producer
+    // that started it saw EOF and was dropped.
+    open.send_replace(true);
+    for _ in 0..200 {
+        if fast_inner.has(digest).await?.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fast_inner.has(digest).await?,
+        Some(u64::try_from(DATA_LEN)?),
+        "the backfill must land once its commit is released"
+    );
+
+    // Read C: the blob is in the fast tier now, so the slow tier is not read.
+    let slow_reads_before_c = slow_reads.load(Ordering::Acquire);
+    let bytes_c = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_through_the_rpc(&mut client, DATA_LEN),
+    )
+    .await
+    .expect("read C must finish")?;
+    assert_eq!(bytes_c, data, "read C must receive the whole blob");
+    assert_eq!(
+        slow_reads.load(Ordering::Acquire),
+        slow_reads_before_c,
+        "read C must be served from the fast tier"
+    );
     Ok(())
 }
